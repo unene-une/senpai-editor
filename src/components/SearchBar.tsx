@@ -103,7 +103,8 @@ const SearchBar: React.FC<SearchBarProps> = ({ content, onContentChange, onClose
         try {
             const flags = matchCase ? 'g' : 'gi';
             const regex = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags);
-            const newContent = content.replace(regex, replaceText);
+            // 関数で返すと $&・$1・$$ などの特殊パターンが展開されず、置換文字列がそのまま入る
+            const newContent = content.replace(regex, () => replaceText);
             const textarea = textareaRef.current;
             if (textarea) {
                 const ok = replaceRange(textarea, 0, content.length, newContent);
