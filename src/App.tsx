@@ -616,6 +616,12 @@ function App() {
     localStorage.setItem('open-folders', JSON.stringify(paths));
   };
 
+  // フォルダパスの比較用キー（Windows の \ と / の混在・末尾スラッシュ・大文字小文字の差を吸収）
+  const normalizePathKey = (p: string) =>
+    p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const isSameFolderPath = (a: string, b: string) =>
+    normalizePathKey(a) === normalizePathKey(b);
+
   // フォルダを読み込む共通処理
   const loadFolderFromPath = async (folderPath: string): Promise<FolderItem | null> => {
     try {
@@ -970,55 +976,72 @@ function App() {
       const { join } = await import('@tauri-apps/api/path');
       const projectPath = await join(config.parentDir, config.folderName);
 
+      const plannedNames = Array.from(
+        { length: config.fileCount },
+        (_, idx) => `${config.fileBaseName}${idx + 1}.txt`,
+      );
+
+      // 既存フォルダを指定された場合に既存の章ファイルを空で上書きしないよう、
+      // 作成予定のファイル名との衝突を書き込み前にまとめて調べる（1つでもあれば何も作らない）
+      let existingEntries: Awaited<ReturnType<typeof readDir>> | null = null;
+      try {
+        existingEntries = await readDir(projectPath);
+      } catch {
+        // フォルダがまだ存在しない場合は readDir が失敗するので、そのまま作成へ進む
+      }
+      if (existingEntries) {
+        const existingLower = new Set(
+          existingEntries.filter(e => e.name).map(e => e.name.toLowerCase()),
+        );
+        const conflicts = plannedNames.filter(name => existingLower.has(name.toLowerCase()));
+        if (conflicts.length > 0) {
+          await messageDialog(
+            `次のファイルが既に存在するため、新規タイトルを作成できません:\n${conflicts.join(', ')}\n\n別のフォルダ名またはファイル名の基本名を指定してください。`,
+            { title: '新規タイトル', kind: 'warning' },
+          );
+          return; // モーダルは閉じず、入力内容を保持したまま戻る
+        }
+      }
 
       await mkdir(projectPath, { recursive: true });
 
       const encoder = new TextEncoder();
-      for (let i = 1; i <= config.fileCount; i++) {
-        const fileName = `${config.fileBaseName}${i}.txt`;
+      for (const fileName of plannedNames) {
         const filePath = await join(projectPath, fileName);
 
-
         try {
-          if (config.encoding === 'Shift-JIS') {
-            const unicodeCodes = Encoding.stringToCode("");
-            const sjisCodes = Encoding.convert(unicodeCodes, {
-              to: 'SJIS',
-              from: 'UNICODE'
-            });
-            await writeFile(filePath, new Uint8Array(sjisCodes));
-          } else {
-            // Use writeFile even for UTF-8 for consistency in project creation
-            await writeFile(filePath, encoder.encode(""));
-          }
+          const data = config.encoding === 'Shift-JIS'
+            ? new Uint8Array(Encoding.convert(Encoding.stringToCode(""), { to: 'SJIS', from: 'UNICODE' }))
+            : encoder.encode("");
+          // createNew: 事前チェック後に同名ファイルができていても OS レベルで上書きしない
+          await writeFile(filePath, data, { createNew: true });
         } catch (fileErr) {
           console.error(`Failed to create file ${fileName}:`, fileErr);
-          throw new Error(`ファイル ${fileName} の作成に失敗しました: ${fileErr}`);
+          const isExistsErr = /already exists|eexist|os error 80\b|os error 17\b/i.test(String(fileErr));
+          throw new Error(
+            isExistsErr
+              ? `ファイル ${fileName} は既に存在するため、上書きせずに中止しました`
+              : `ファイル ${fileName} の作成に失敗しました: ${fileErr}`,
+          );
         }
       }
 
       setShowNewProjectModal(false);
-      // Auto-open the new folder
-      const folderName = config.folderName;
-      const entries = await readDir(projectPath);
-      const folderItems: FileItem[] = [];
 
-      for (const e of entries) {
-        if (e.name) {
-          const itemPath = await join(projectPath, e.name);
-          folderItems.push({
-            name: e.name,
-            path: itemPath,
-            type: (e.isDirectory ? 'folder' : 'file') as 'file' | 'folder',
-          });
-        }
+      // 作成したフォルダをサイドバーに反映し、再起動後も残るよう保存する。
+      // 既に開いているフォルダならエントリを差し替え（重複登録しない）、なければ追加する
+      const existing = folders.find(f => isSameFolderPath(f.path, projectPath));
+      const folder = await loadFolderFromPath(existing?.path ?? projectPath);
+      if (folder) {
+        setFolders(prev => {
+          const existsIndex = prev.findIndex(f => isSameFolderPath(f.path, folder.path));
+          const next = existsIndex >= 0
+            ? prev.map((f, idx) => (idx === existsIndex ? folder : f))
+            : [...prev, folder];
+          saveFolderPaths(next);
+          return next;
+        });
       }
-
-      const filteredItems = folderItems
-        .filter(e => e.type === 'file' && e.name.endsWith('.txt'))
-        .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-
-      setFolders(prev => [...prev, { name: folderName, path: projectPath, files: filteredItems }]);
 
     } catch (err) {
       console.error("Failed to create project:", err);
