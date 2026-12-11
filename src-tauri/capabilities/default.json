@@ -76,6 +76,14 @@
     },
     "fs:allow-exists",
     {
+      "identifier": "fs:allow-remove",
+      "allow": [
+        {
+          "path": "**/*.senpai-tmp"
+        }
+      ]
+    },
+    {
       "identifier": "fs:allow-watch",
       "allow": [
         {
