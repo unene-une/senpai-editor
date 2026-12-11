@@ -7,6 +7,8 @@ import { askDialog, messageDialog, saveDialog, openDialog } from './utils/dialog
 import { writeTextFile, readDir } from '@tauri-apps/plugin-fs';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { encodeForSave, SaveEncoding } from './utils/textEncoding';
+import { writeFileAtomic, runExclusiveForPath } from './utils/fileSave';
 import { defaultSettings, AppSettings, createSettingsBackup, parseSettingsBackup, sanitizeSettings } from './settings';
 
 // Define FileItem type locally for now
@@ -35,6 +37,17 @@ type FileBuffer = {
   scrollTop?: number;
   scrollLeft?: number;
 };
+
+// saveBuffer の結果。unrepresentable はディスクに触る前に止めたことを表す
+type SaveResult =
+  | { ok: true }
+  | { ok: false; reason: 'unrepresentable'; chars: string[]; total: number }
+  | { ok: false; reason: 'io'; error: unknown };
+
+const toSaveEncoding = (encoding: string): SaveEncoding =>
+  encoding === 'Shift-JIS' ? 'Shift-JIS' : 'UTF-8';
+
+const fileNameOf = (path: string) => path.split(/[\\/]/).pop() ?? path;
 
 import { checkProofing, ProofingIssue } from "./utils/proofreader";
 import { countPureChars } from "./utils/textStats";
@@ -101,6 +114,9 @@ function getContrastColor(hex: string, strength: number = 0.3) {
 
 function App() {
   const [content, setContent] = useState("");
+  // await をまたぐ保存処理から最新の本文を読むための参照（無題の「名前を付けて保存」で使う）
+  const contentRef = useRef(content);
+  contentRef.current = content;
   const [currentFilePath, setCurrentFilePath] = useState<string | null>(null);
   const [folders, setFolders] = useState<FolderItem[]>([]);
   const [settings, setSettings] = useState(defaultSettings);
@@ -123,6 +139,15 @@ function App() {
   const [dirtyFileSet, setDirtyFileSet] = useState<Set<string>>(new Set());
   const dirtyFileSetRef = useRef<Set<string>>(new Set()); // onCloseRequested用
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showToast = (message: string, durationMs: number) => {
+    if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
+    setToastMessage(message);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      setToastMessage(null);
+    }, durationMs);
+  };
 
   const markDirty = (path: string) => {
     dirtyFileSetRef.current = new Set(dirtyFileSetRef.current).add(path);
@@ -398,36 +423,36 @@ function App() {
       if (dirtyPaths.length === 0) return;
 
       let savedCount = 0;
+      const skippedNames: string[] = [];
+      const failedNames: string[] = [];
       for (const path of dirtyPaths) {
         const buf = fileBuffers.current.get(path);
         // 保存不要ならスキップ
         if (!buf || !buf.isDirty) continue;
 
-        try {
-          // 書き込み中に watch イベントが先着しても無視できるよう、書く前にも記録する
-          markSaved(path);
-          if (buf.encoding === 'Shift-JIS') {
-            const { writeFile } = await import('@tauri-apps/plugin-fs');
-            const unicodeCodes = Encoding.stringToCode(buf.content);
-            const sjisCodes = Encoding.convert(unicodeCodes, { to: 'SJIS', from: 'UNICODE' });
-            await writeFile(path, new Uint8Array(sjisCodes));
-          } else {
-            const { writeTextFile } = await import('@tauri-apps/plugin-fs');
-            await writeTextFile(path, buf.content);
-          }
-
-          markSaved(path);
-          fileBuffers.current.set(path, { ...buf, isDirty: false, originalContent: buf.content });
-          unmarkDirty(path);
+        // 自動保存ではダイアログを出さない。保存できなかったファイルは dirty のまま残し、トーストで知らせる
+        const result = await saveBuffer(path, buf.content, toSaveEncoding(buf.encoding));
+        if (result.ok) {
           savedCount++;
-        } catch (err) {
-          console.error(`Auto-save failed for ${path}:`, err);
+        } else if (result.reason === 'unrepresentable') {
+          skippedNames.push(fileNameOf(path));
+        } else {
+          console.error(`Auto-save failed for ${path}:`, result.error);
+          failedNames.push(fileNameOf(path));
         }
       }
 
-      if (savedCount > 0) {
-        setToastMessage('自動保存完了');
-        setTimeout(() => setToastMessage(null), 3000);
+      const problems: string[] = [];
+      if (skippedNames.length > 0) {
+        problems.push(`Shift-JIS で保存できない文字があるため自動保存しませんでした: ${skippedNames.join(', ')}（Ctrl+S で保存方法を選べます）`);
+      }
+      if (failedNames.length > 0) {
+        problems.push(`自動保存に失敗しました: ${failedNames.join(', ')}`);
+      }
+      if (problems.length > 0) {
+        showToast(problems.join(' / '), 8000);
+      } else if (savedCount > 0) {
+        showToast('自動保存完了', 3000);
       }
     }, 20 * 60 * 1000);
 
@@ -437,6 +462,7 @@ function App() {
   // Handle content change to set dirty + バッファ同期
   const handleContentChange = useCallback((newContent: string) => {
     setContent(newContent);
+    contentRef.current = newContent;
     if (currentFilePathRef.current) {
       const path = currentFilePathRef.current;
       const existing = fileBuffers.current.get(path);
@@ -789,52 +815,119 @@ function App() {
     focusForIme(textarea);
   }, [currentFilePath]);
 
-  const handleSave = async () => {
+  /**
+   * 自動保存・手動保存・名前を付けて保存で共通の書き込み処理。
+   * 1. Shift-JIS で表せない文字があれば、ディスクに触らずに止める（H3）
+   * 2. 同じフォルダの一時ファイルに書いてから rename で置き換える（H6）
+   * 3. 書き終えた時点の最新のバッファと書いた内容を比べ、保存中に入力があれば dirty のまま残す（H5）
+   * 同じパスへの保存は順番に実行する。
+   * untitled は無題の本文を新しいパスに保存する場合（名前を付けて保存）。
+   */
+  const saveBuffer = async (
+    path: string,
+    text: string,
+    encoding: SaveEncoding,
+    untitled = false,
+  ): Promise<SaveResult> => {
+    const encoded = encodeForSave(text, encoding);
+    if (!encoded.ok) {
+      return { ok: false, reason: 'unrepresentable', chars: encoded.chars, total: encoded.total };
+    }
     try {
-      let savedPath: string | null = currentFilePath;
+      await runExclusiveForPath(path, async () => {
+        // 自分の書き込みで外部変更の検出が発火しないよう、書く前・置き換える直前・後に記録する
+        markSaved(path);
+        await writeFileAtomic(path, encoded.bytes, () => markSaved(path));
+        markSaved(path);
+        declinedExternalContentRef.current.delete(path);
 
-      if (savedPath) {
-        markSaved(savedPath); // 書き込み中の watch イベント対策（完了後にも再記録する）
-        const { writeFile } = await import('@tauri-apps/plugin-fs');
-        if (currentEncoding === 'Shift-JIS') {
-          const unicodeCodes = Encoding.stringToCode(content);
-          const sjisCodes = Encoding.convert(unicodeCodes, { to: 'SJIS', from: 'UNICODE' });
-          await writeFile(savedPath, new Uint8Array(sjisCodes));
+        if (untitled) {
+          // 書いている間に別のファイルへ切り替えていたら、無題の本文を結び付けない
+          if (currentFilePathRef.current !== null) return;
+          const latest = contentRef.current;
+          const stillDirty = latest !== text;
+          fileBuffers.current.set(path, {
+            content: latest, encoding, isDirty: stillDirty, originalContent: text,
+          });
+          // effect を待たずに ref も更新し、直後の入力がこのファイルのバッファに入るようにする
+          currentFilePathRef.current = path;
+          setCurrentFilePath(path);
+          if (stillDirty) markDirty(path); else unmarkDirty(path);
         } else {
-          await writeTextFile(savedPath, content);
+          const latest = fileBuffers.current.get(path);
+          // 保存中にリネームなどでバッファが無くなっていたら作り直さない
+          if (!latest) return;
+          const stillDirty = latest.content !== text;
+          fileBuffers.current.set(path, {
+            ...latest, encoding, isDirty: stillDirty, originalContent: text,
+          });
+          if (stillDirty) markDirty(path); else unmarkDirty(path);
         }
+
+        // 「UTF-8 で保存」を選んだ場合など、表示中のファイルの文字コードが変わったら合わせる。
+        // ref も直接更新しないと、次の入力で handleContentChange が古い文字コードをバッファに戻してしまう
+        if (currentFilePathRef.current === path && currentEncodingRef.current !== encoding) {
+          currentEncodingRef.current = encoding;
+          setCurrentEncoding(encoding);
+        }
+      });
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, reason: 'io', error };
+    }
+  };
+
+  // 手動保存・名前を付けて保存：Shift-JIS で表せない文字があれば「UTF-8 で保存／キャンセル」を選ばせる
+  const saveWithPrompt = async (path: string, encoding: SaveEncoding, untitled: boolean) => {
+    const latestText = () => untitled
+      ? contentRef.current
+      : (fileBuffers.current.get(path)?.content ?? contentRef.current);
+
+    let result = await saveBuffer(path, latestText(), encoding, untitled);
+    if (!result.ok && result.reason === 'unrepresentable') {
+      const more = result.total > result.chars.length
+        ? `（ほか ${result.total - result.chars.length} 種類）`
+        : '';
+      const useUtf8 = await askDialog(
+        `次の文字は Shift-JIS で保存できません:\n${result.chars.join(' ')}${more}\n\n` +
+        `UTF-8 で保存すると、このファイルの文字コードは UTF-8 に変わります。\n` +
+        `「キャンセル」を選ぶと保存しません。`,
+        { title: '文字コードの警告', kind: 'warning', okLabel: 'UTF-8 で保存', cancelLabel: 'キャンセル' }
+      );
+      if (!useUtf8) return;
+      if (untitled && currentFilePathRef.current !== null) return;
+      result = await saveBuffer(path, latestText(), 'UTF-8', untitled);
+    }
+    if (!result.ok && result.reason === 'io') {
+      console.error('Failed to save file:', result.error);
+      await messageDialog(
+        `保存に失敗しました:\n${result.error}\n\n保存先のファイルは書き換えていません。`,
+        { title: 'エラー', kind: 'error' }
+      );
+    }
+  };
+
+  // Ctrl+S の連打でダイアログが重ならないようにする
+  const isManualSavingRef = useRef(false);
+  const handleSave = async () => {
+    if (isManualSavingRef.current) return;
+    isManualSavingRef.current = true;
+    try {
+      const path = currentFilePathRef.current;
+      const encoding = toSaveEncoding(currentEncodingRef.current);
+      if (path) {
+        await saveWithPrompt(path, encoding, false);
       } else {
         const selected = await saveDialog({
           filters: [{ name: 'Text', extensions: ['txt'] }]
         });
-        if (selected) {
-          markSaved(selected);
-          if (currentEncoding === 'Shift-JIS') {
-            const { writeFile } = await import('@tauri-apps/plugin-fs');
-            const unicodeCodes = Encoding.stringToCode(content);
-            const sjisCodes = Encoding.convert(unicodeCodes, { to: 'SJIS', from: 'UNICODE' });
-            await writeFile(selected, new Uint8Array(sjisCodes));
-          } else {
-            await writeTextFile(selected, content);
-          }
-          setCurrentFilePath(selected);
-          savedPath = selected;
-        }
-      }
-
-      // dirty フラグをクリア
-      if (savedPath) {
-        markSaved(savedPath);
-        fileBuffers.current.set(savedPath, {
-          content, encoding: currentEncoding, isDirty: false,
-          originalContent: content,
-        });
-        unmarkDirty(savedPath);
+        if (selected) await saveWithPrompt(selected, encoding, true);
       }
     } catch (err) {
       console.error('Failed to save file:', err);
       await messageDialog(`保存に失敗しました:\n${err}`, { title: 'エラー', kind: 'error' });
     } finally {
+      isManualSavingRef.current = false;
       // Ctrl+S 実行後にフォーカスがどこにも無い状態になることがあるため、本文に戻す
       restoreEditorFocusIfIdle();
     }
