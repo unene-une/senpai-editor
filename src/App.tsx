@@ -1068,11 +1068,29 @@ function App() {
     }
 
     try {
-      const { rename } = await import('@tauri-apps/plugin-fs');
+      const { rename, readDir } = await import('@tauri-apps/plugin-fs');
       const { join, dirname } = await import('@tauri-apps/api/path');
 
       const parentDir = await dirname(file.path);
       const newPath = await join(parentDir, newName);
+
+      // Windows の rename は同名の既存ファイルを黙って置き換えるため、実ファイルシステムで
+      // 同じフォルダに同名のファイル／フォルダがないか確かめる（サイドバーは .txt しか持たないので使わない）。
+      // NTFS は大文字小文字を区別しないので小文字にそろえて比べる。リネーム対象そのものは除くことで、
+      // chapter1.txt → Chapter1.txt のような大文字小文字だけの変更は止めない。
+      // exists() ではなく readDir() を使うのは、既存の fs:allow-read-dir（**）だけで動き、権限を増やさずに済むため
+      const newNameLower = newName.toLowerCase();
+      const entries = await readDir(parentDir);
+      const conflict = entries.find(e =>
+        e.name !== file.name && e.name.toLowerCase() === newNameLower
+      );
+      if (conflict) {
+        await messageDialog(
+          `「${conflict.name}」が同じフォルダに既にあるため、名前を変更できません。\n別の名前を指定してください。`,
+          { title: '名前の変更', kind: 'warning' }
+        );
+        return;
+      }
 
       // リネームは自アプリの変更なので、旧パス・新パスの両方で発生するwatchイベントを無視させる
       markSaved(file.path);
