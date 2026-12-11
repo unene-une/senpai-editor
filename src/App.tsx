@@ -357,10 +357,19 @@ function App() {
           return;
         }
 
-        const confirmed = await askDialog(
-          `ファイルが外部で変更されました:\n${filePath.split(/[\\/]/).pop()}\n\n再読み込みしますか？`,
-          { title: 'ファイル変更検出', kind: 'info', okLabel: 'はい', cancelLabel: 'いいえ' }
-        );
+        const fileName = filePath.split(/[\\/]/).pop();
+        // この関数は useEffect のクロージャ内にあるため、state の dirtyFileSet ではなく ref を見る
+        const hasUnsavedChanges =
+          dirtyFileSetRef.current.has(filePath) || existingBuffer?.isDirty === true;
+        const confirmed = hasUnsavedChanges
+          ? await askDialog(
+            `ファイルが外部で変更されました:\n${fileName}\n\nエディタには未保存の変更があります。再読み込みすると未保存の変更は失われます。\n再読み込みしますか？`,
+            { title: 'ファイル変更検出（未保存の変更あり）', kind: 'warning', okLabel: '破棄して再読み込み', cancelLabel: 'キャンセル' }
+          )
+          : await askDialog(
+            `ファイルが外部で変更されました:\n${fileName}\n\n再読み込みしますか？`,
+            { title: 'ファイル変更検出', kind: 'info', okLabel: 'はい', cancelLabel: 'いいえ' }
+          );
         if (confirmed) {
           declinedExternalContentRef.current.delete(filePath);
           await readFileWithEncoding(filePath);
